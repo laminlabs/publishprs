@@ -14,6 +14,7 @@ def _remove(body: str) -> str:
         "Resolves https://github.com/acme/private/issues/3",
         "Part of #14",
         "Internal PR: https://github.com/acme/private/pull/8",
+        "Related [private PR](https://github.com/acme/private/pull/10).",
         "Partially addresses:\n\n- acme/private#9",
         "Addresses:\n\n- https://github.com/acme/private/issues/4\n- acme/private#5",
     ],
@@ -43,3 +44,8 @@ def test_keeps_heading_when_its_list_has_other_items():
     body = "Fixes:\n\n- acme/private#5\n- https://github.com/acme/public/issues/6"
 
     assert _remove(body) == "Fixes:\n\n- https://github.com/acme/public/issues/6"
+
+
+@pytest.mark.parametrize("description", ["Faster exports", "- Faster exports"])
+def test_keeps_short_description_above_a_private_link(description):
+    assert _remove(f"{description}\n\nAddresses acme/private#12") == description

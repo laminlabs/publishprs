@@ -14,10 +14,10 @@ import requests
 from dotenv import load_dotenv
 
 _ISSUE = (
-    r"(?:https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:#[\w-]+)?"
+    r"(?:(?:\[[^\]]*\]\()?https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:#[\w-]+)?\)?"
     r"|([\w.-]+/[\w.-]+)?#\d+)"
 )
-_LABEL = r"[A-Za-z-]+(?: [A-Za-z-]+){0,2}"
+_LABEL = r"[A-Za-z][A-Za-z-]*(?: [A-Za-z-]+){0,2}"
 _ISSUE_LINE = re.compile(
     rf"\s*(?:[-*]\s+)?(?:{_LABEL}:?\s+)?{_ISSUE}(?:\s*,\s*{_ISSUE})*\.?\s*"
 )
@@ -69,15 +69,21 @@ def _remove_private_references(
         repos = [url or short for url, short in re.findall(_ISSUE, line)]
         return any(not repo or is_private_repo(repo) for repo in repos)
 
+    def is_list_item(line: str) -> bool:
+        return re.match(r"\s*[-*]\s", line) is not None
+
     removed = [is_private_line(line) for line in lines]
     for i, line in enumerate(lines):
         if not _HEADING_LINE.fullmatch(line):
             continue
-        end = i + 1
-        while end < len(lines) and (removed[end] or not lines[end].strip()):
-            end += 1
-        list_continues = end < len(lines) and re.match(r"\s*[-*]\s", lines[end])
-        removed[i] = any(removed[i + 1 : end]) and not list_continues
+        following = [j for j in range(i + 1, len(lines)) if lines[j].strip()]
+        if not following or not removed[following[0]]:
+            continue
+        introduces_list = line.rstrip().endswith(":") or is_list_item(
+            lines[following[0]]
+        )
+        next_kept = next((lines[j] for j in following if not removed[j]), "")
+        removed[i] = introduces_list and not is_list_item(next_kept)
 
     kept = [line for line, remove in zip(lines, removed, strict=True) if not remove]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
