@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,8 @@ import requests
 from dotenv import load_dotenv
 
 _ISSUE = (
-    r"(?:https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+(?:#\S+)?"
-    r"|(?:[\w.-]+/[\w.-]+)?#\d+)"
+    r"(?:https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:#\S+)?"
+    r"|([\w.-]+/[\w.-]+)?#\d+)"
 )
 _KEYWORD = (
     r"(?:Address\w*|Close[sd]?|Fix(?:es|ed)?|Internal ref|Part of"
@@ -26,26 +27,60 @@ _ISSUE_LINE = re.compile(
 _KEYWORD_LINE = re.compile(rf"\s*{_KEYWORD}:?\s*", re.IGNORECASE)
 
 
-def _remove_issue_references(pr_body: str) -> str:
-    """Remove lines that only link issues or pull requests.
+def _is_private_repo(repo: str, token: str) -> bool:
+    """Check whether a GitHub repository is private.
+
+    Args:
+        repo: Repository as "owner/repo"
+        token: GitHub token
+
+    Returns:
+        True if the repository is private or the token can't see it
+    """
+    response = requests.get(
+        f"https://api.github.com/repos/{repo}",
+        headers={"Authorization": f"token {token}"},
+    )
+    if response.status_code == 404:
+        return True
+    response.raise_for_status()
+    return response.json()["private"]
+
+
+def _remove_private_references(
+    pr_body: str, is_private_repo: Callable[[str], bool]
+) -> str:
+    """Remove lines that only link issues or pull requests of private repositories.
+
+    Numbers without a repository, such as #12, are removed because they would link
+    to an unrelated PR in the target repository.
 
     Args:
         pr_body: PR description/body text
+        is_private_repo: Returns whether the repository "owner/repo" is private
 
     Returns:
-        PR body without these lines and the headings that introduced them
+        PR body without these lines and the headings that only introduced them
     """
     lines = pr_body.splitlines()
-    kept: list[str] = []
-    for line in lines:
-        if _ISSUE_LINE.fullmatch(line):
-            while kept and not kept[-1].strip():
-                kept.pop()
-            if kept and _KEYWORD_LINE.fullmatch(kept[-1]):
-                kept.pop()
-            kept.append("")
-        else:
-            kept.append(line)
+
+    def is_private_line(line: str) -> bool:
+        if not _ISSUE_LINE.fullmatch(line):
+            return False
+        repos = [url or short for url, short in re.findall(_ISSUE, line)]
+        return any(not repo or is_private_repo(repo) for repo in repos)
+
+    removed = [is_private_line(line) for line in lines]
+    for i, line in enumerate(lines):
+        if not _KEYWORD_LINE.fullmatch(line):
+            continue
+        end = i + 1
+        while end < len(lines) and (removed[end] or not lines[end].strip()):
+            end += 1
+        list_continues = end < len(lines) and re.match(r"\s*[-*]\s", lines[end])
+        removed[i] = any(removed[i + 1 : end]) and not list_continues
+
+    kept = [line for line, remove in zip(lines, removed, strict=True) if not remove]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
 
 
@@ -370,7 +405,10 @@ class Publisher:
         # Process assets (download, upload to LaminDB, replace URLs)
         updated_body = _process_assets(
             self.source_repo,
-            _remove_issue_references(pr_data["body"] or ""),
+            _remove_private_references(
+                pr_data["body"] or "",
+                lambda repo: _is_private_repo(repo, self.source_token),
+            ),
             pull_id,
             self.source_token,
         )
