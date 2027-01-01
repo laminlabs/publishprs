@@ -1,15 +1,92 @@
 """Publish private PRs to public repos with LaminDB asset hosting."""
 
+import functools
 import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import lamindb as ln
 import requests
 from dotenv import load_dotenv
+
+_ISSUE = (
+    r"(?:(?:\[[^\]]*\]\()?https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:#[\w-]+)?\)?"
+    r"|([\w.-]+/[\w.-]+)?#\d+)"
+)
+_LABEL = r"[A-Za-z][A-Za-z-]*(?: [A-Za-z-]+){0,2}"
+_ISSUE_LINE = re.compile(
+    rf"\s*(?:[-*]\s+)?(?:{_LABEL}:?\s+)?{_ISSUE}(?:\s*,\s*{_ISSUE})*\.?\s*"
+)
+_HEADING_LINE = re.compile(rf"\s*(?:#+\s+)?{_LABEL}:?\s*")
+
+
+@functools.cache
+def _is_private_repo(repo: str, token: str) -> bool:
+    """Check whether a GitHub repository is private.
+
+    Args:
+        repo: Repository as "owner/repo"
+        token: GitHub token
+
+    Returns:
+        True if the repository is private or the token can't see it
+    """
+    response = requests.get(
+        f"https://api.github.com/repos/{repo}",
+        headers={"Authorization": f"token {token}"},
+    )
+    if response.status_code == 404:
+        return True
+    response.raise_for_status()
+    return response.json()["private"]
+
+
+def _remove_private_references(
+    pr_body: str, is_private_repo: Callable[[str], bool]
+) -> str:
+    """Remove lines that only link issues or pull requests of private repositories.
+
+    A line may start with a label of up to three words, such as "Addresses" or
+    "Internal PR:". Numbers without a repository, such as #12, are removed because
+    they would link to an unrelated PR in the target repository.
+
+    Args:
+        pr_body: PR description/body text
+        is_private_repo: Returns whether the repository "owner/repo" is private
+
+    Returns:
+        PR body without these lines and the headings that only introduced them
+    """
+    lines = pr_body.splitlines()
+
+    def is_private_line(line: str) -> bool:
+        if not _ISSUE_LINE.fullmatch(line):
+            return False
+        repos = [url or short for url, short in re.findall(_ISSUE, line)]
+        return any(not repo or is_private_repo(repo) for repo in repos)
+
+    def is_list_item(line: str) -> bool:
+        return re.match(r"\s*[-*]\s", line) is not None
+
+    removed = [is_private_line(line) for line in lines]
+    for i, line in enumerate(lines):
+        if not _HEADING_LINE.fullmatch(line):
+            continue
+        following = [j for j in range(i + 1, len(lines)) if lines[j].strip()]
+        if not following or not removed[following[0]]:
+            continue
+        introduces_list = line.rstrip().endswith(":") or is_list_item(
+            lines[following[0]]
+        )
+        next_kept = next((lines[j] for j in following if not removed[j]), "")
+        removed[i] = introduces_list and not is_list_item(next_kept)
+
+    kept = [line for line, remove in zip(lines, removed, strict=True) if not remove]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
 
 
 def _parse_github_repo_url(url: str) -> tuple[str | Any, ...]:
@@ -141,7 +218,6 @@ def _process_assets(
 def _create_public_pr(
     dest_owner: str,
     dest_repo: str,
-    source_repo: str,
     pr_data: dict,
     updated_body: str,
     author_name: str,
@@ -153,7 +229,6 @@ def _create_public_pr(
     Args:
         dest_owner: Destination repository owner
         dest_repo: Destination repository name
-        source_repo: Source repository name
         pr_data: Original PR data
         updated_body: Updated PR body with replaced asset URLs
         author_name: Original PR author's name
@@ -237,20 +312,12 @@ def _create_public_pr(
         "Accept": "application/vnd.github.v3+json",
     }
 
-    # Remove the author attribution footer
-    pr_body = f"""{updated_body}
-
----
-
-Original PR: https://github.com/{dest_owner}/{source_repo}/pull/{pr_data["number"]}
-"""
-
     create_pr_url = f"https://api.github.com/repos/{dest_owner}/{dest_repo}/pulls"
     response = requests.post(
         create_pr_url,
         json={
             "title": pr_data["title"],
-            "body": pr_body,
+            "body": updated_body,
             "head": branch_name,
             "base": "main",
         },
@@ -342,14 +409,19 @@ class Publisher:
 
         # Process assets (download, upload to LaminDB, replace URLs)
         updated_body = _process_assets(
-            self.source_repo, pr_data["body"] or "", pull_id, self.source_token
+            self.source_repo,
+            _remove_private_references(
+                pr_data["body"] or "",
+                lambda repo: _is_private_repo(repo, self.source_token),
+            ),
+            pull_id,
+            self.source_token,
         )
 
         # Create PR in target repo
         pr_url = _create_public_pr(
             self.target_owner,
             self.target_repo,
-            self.source_repo,
             pr_data,
             updated_body,
             author_name,
