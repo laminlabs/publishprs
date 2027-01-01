@@ -1,5 +1,6 @@
 """Publish private PRs to public repos with LaminDB asset hosting."""
 
+import functools
 import os
 import re
 import subprocess
@@ -13,20 +14,17 @@ import requests
 from dotenv import load_dotenv
 
 _ISSUE = (
-    r"(?:https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:#\S+)?"
+    r"(?:https://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+(?:#[\w-]+)?"
     r"|([\w.-]+/[\w.-]+)?#\d+)"
 )
-_KEYWORD = (
-    r"(?:Address\w*|Close[sd]?|Fix(?:es|ed)?|Internal ref|Part of"
-    r"|Related to|Relies on|Resolve[sd]?|This PR supersedes)"
-)
+_LABEL = r"[A-Za-z-]+(?: [A-Za-z-]+){0,2}"
 _ISSUE_LINE = re.compile(
-    rf"\s*(?:[-*]\s+)?(?:{_KEYWORD}:?\s+)?{_ISSUE}(?:\s*,\s*{_ISSUE})*\.?\s*",
-    re.IGNORECASE,
+    rf"\s*(?:[-*]\s+)?(?:{_LABEL}:?\s+)?{_ISSUE}(?:\s*,\s*{_ISSUE})*\.?\s*"
 )
-_KEYWORD_LINE = re.compile(rf"\s*{_KEYWORD}:?\s*", re.IGNORECASE)
+_HEADING_LINE = re.compile(rf"\s*(?:#+\s+)?{_LABEL}:?\s*")
 
 
+@functools.cache
 def _is_private_repo(repo: str, token: str) -> bool:
     """Check whether a GitHub repository is private.
 
@@ -52,8 +50,9 @@ def _remove_private_references(
 ) -> str:
     """Remove lines that only link issues or pull requests of private repositories.
 
-    Numbers without a repository, such as #12, are removed because they would link
-    to an unrelated PR in the target repository.
+    A line may start with a label of up to three words, such as "Addresses" or
+    "Internal PR:". Numbers without a repository, such as #12, are removed because
+    they would link to an unrelated PR in the target repository.
 
     Args:
         pr_body: PR description/body text
@@ -72,7 +71,7 @@ def _remove_private_references(
 
     removed = [is_private_line(line) for line in lines]
     for i, line in enumerate(lines):
-        if not _KEYWORD_LINE.fullmatch(line):
+        if not _HEADING_LINE.fullmatch(line):
             continue
         end = i + 1
         while end < len(lines) and (removed[end] or not lines[end].strip()):
@@ -81,7 +80,7 @@ def _remove_private_references(
         removed[i] = any(removed[i + 1 : end]) and not list_continues
 
     kept = [line for line, remove in zip(lines, removed, strict=True) if not remove]
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip("\n")
 
 
 def _parse_github_repo_url(url: str) -> tuple[str | Any, ...]:

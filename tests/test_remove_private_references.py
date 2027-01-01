@@ -13,6 +13,8 @@ def _remove(body: str) -> str:
         "Addresses: https://github.com/acme/private/issues/1, https://github.com/acme/private/issues/2",
         "Resolves https://github.com/acme/private/issues/3",
         "Part of #14",
+        "Internal PR: https://github.com/acme/private/pull/8",
+        "Partially addresses:\n\n- acme/private#9",
         "Addresses:\n\n- https://github.com/acme/private/issues/4\n- acme/private#5",
     ],
 )
@@ -28,6 +30,7 @@ def test_removes_lines_that_only_link_private_issues(references):
         "Fixes:\n\n- Sheets keep their sort order.",
         "Related to https://github.com/acme/public/pull/7",
         "Compare:\n\n- https://github.com/acme/public/pull/7",
+        "    indented = True",
         "- The `#12` label is now visible.",
         "## 2026\n\nFixed",
     ],
