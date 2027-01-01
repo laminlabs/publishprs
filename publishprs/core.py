@@ -11,6 +11,43 @@ import lamindb as ln
 import requests
 from dotenv import load_dotenv
 
+_ISSUE = (
+    r"(?:https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+(?:#\S+)?"
+    r"|(?:[\w.-]+/[\w.-]+)?#\d+)"
+)
+_KEYWORD = (
+    r"(?:Address\w*|Close[sd]?|Fix(?:es|ed)?|Internal ref|Part of"
+    r"|Related to|Relies on|Resolve[sd]?|This PR supersedes)"
+)
+_ISSUE_LINE = re.compile(
+    rf"\s*(?:[-*]\s+)?(?:{_KEYWORD}:?\s+)?{_ISSUE}(?:\s*,\s*{_ISSUE})*\.?\s*",
+    re.IGNORECASE,
+)
+_KEYWORD_LINE = re.compile(rf"\s*{_KEYWORD}:?\s*", re.IGNORECASE)
+
+
+def _remove_issue_references(pr_body: str) -> str:
+    """Remove lines that only link issues or pull requests.
+
+    Args:
+        pr_body: PR description/body text
+
+    Returns:
+        PR body without these lines and the headings that introduced them
+    """
+    lines = pr_body.splitlines()
+    kept: list[str] = []
+    for line in lines:
+        if _ISSUE_LINE.fullmatch(line):
+            while kept and not kept[-1].strip():
+                kept.pop()
+            if kept and _KEYWORD_LINE.fullmatch(kept[-1]):
+                kept.pop()
+            kept.append("")
+        else:
+            kept.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
 
 def _parse_github_repo_url(url: str) -> tuple[str | Any, ...]:
     """Parse GitHub repository URL into owner and repo.
@@ -141,7 +178,6 @@ def _process_assets(
 def _create_public_pr(
     dest_owner: str,
     dest_repo: str,
-    source_repo: str,
     pr_data: dict,
     updated_body: str,
     author_name: str,
@@ -153,7 +189,6 @@ def _create_public_pr(
     Args:
         dest_owner: Destination repository owner
         dest_repo: Destination repository name
-        source_repo: Source repository name
         pr_data: Original PR data
         updated_body: Updated PR body with replaced asset URLs
         author_name: Original PR author's name
@@ -237,20 +272,12 @@ def _create_public_pr(
         "Accept": "application/vnd.github.v3+json",
     }
 
-    # Remove the author attribution footer
-    pr_body = f"""{updated_body}
-
----
-
-Original PR: https://github.com/{dest_owner}/{source_repo}/pull/{pr_data["number"]}
-"""
-
     create_pr_url = f"https://api.github.com/repos/{dest_owner}/{dest_repo}/pulls"
     response = requests.post(
         create_pr_url,
         json={
             "title": pr_data["title"],
-            "body": pr_body,
+            "body": updated_body,
             "head": branch_name,
             "base": "main",
         },
@@ -342,14 +369,16 @@ class Publisher:
 
         # Process assets (download, upload to LaminDB, replace URLs)
         updated_body = _process_assets(
-            self.source_repo, pr_data["body"] or "", pull_id, self.source_token
+            self.source_repo,
+            _remove_issue_references(pr_data["body"] or ""),
+            pull_id,
+            self.source_token,
         )
 
         # Create PR in target repo
         pr_url = _create_public_pr(
             self.target_owner,
             self.target_repo,
-            self.source_repo,
             pr_data,
             updated_body,
             author_name,
